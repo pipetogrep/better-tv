@@ -99,6 +99,8 @@ public class MainActivity extends Activity {
     static class AppEntry {
         String key, pkg, label;
         Drawable banner, icon;
+        /** Re-reads the app's own banner at its largest size (launch animation); null for drawn cards. */
+        java.util.function.Supplier<Drawable> source;
         Intent launch;
         int color;
         boolean system;
@@ -812,10 +814,17 @@ public class MainActivity extends Activity {
      * 16:9. App banners arrive at 640x360 or larger; holding them at that size cost ~1 MB each.
      */
     Drawable fitBanner(Drawable d) {
-        int w = Math.round(tileW * FOCUS_SCALE), h = w * 9 / 16;
+        int w = Math.round(tileW * FOCUS_SCALE);
         if (d == null || w <= 0) return d;
+        return new BitmapDrawable(getResources(), cropTo(d, w));
+    }
+
+    /** A drawable centre-cropped into a 16:9 bitmap w pixels wide, scaled once from its own pixels. */
+    static Bitmap cropTo(Drawable d, int w) {
+        int h = w * 9 / 16;
         Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(b);
+        if (d instanceof BitmapDrawable) ((BitmapDrawable) d).setMipMap(true);  // smooth when shrunk a lot
         int iw = d.getIntrinsicWidth(), ih = d.getIntrinsicHeight();
         Rect old = d.copyBounds();
         if (iw <= 0 || ih <= 0) {
@@ -827,11 +836,25 @@ public class MainActivity extends Activity {
         }
         d.draw(c);
         d.setBounds(old);
-        return new BitmapDrawable(getResources(), b);
+        return b;
     }
 
-    Bitmap tvosCard(AppEntry e) {
-        int w = 640, h = 360;
+    /**
+     * An app's banner or icon at the largest size it ships. The plain load* calls pick the size for
+     * the TV's density, which leaves better art unused (some apps carry 640x360 next to 320x180).
+     */
+    static Drawable largest(PackageManager pm, ActivityInfo ai, int res) {
+        if (res == 0) return null;
+        try {
+            return pm.getResourcesForApplication(ai.applicationInfo)
+                    .getDrawableForDensity(res, android.util.DisplayMetrics.DENSITY_XXXHIGH, null);
+        } catch (PackageManager.NameNotFoundException | Resources.NotFoundException e) {
+            return null;
+        }
+    }
+
+    Bitmap tvosCard(AppEntry e, int w) {
+        int h = w * 9 / 16;
         Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(b);
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
@@ -1325,7 +1348,7 @@ public class MainActivity extends Activity {
         int startColor = a.banner != null ? edgeColor(a) : a.color;
         int endColor = launchBackground(a, startColor);
         LaunchCard art = new LaunchCard(card, radius * tile.getScaleX(),
-                a.banner != null ? bannerArt(a) : null, copyOf(a.icon), startColor,
+                a.banner != null ? launchArt(a) : null, copyOf(a.icon), startColor,
                 // Icon apps fill with a flat colour, so they can hand off to the app's own colour.
                 a.banner == null && colorDistance(startColor, endColor) > 12 ? endColor : startColor);
         View ov = new View(this);
@@ -1453,12 +1476,37 @@ public class MainActivity extends Activity {
         return Color.rgb(r / px.length, g / px.length, bl / px.length);
     }
 
-    /** Banner rendered sharp, minus a hairline border so anti-aliased edges don't get extended. */
-    Bitmap bannerArt(AppEntry a) {
-        int w = 640, h = 360, in = 3;
-        Bitmap full = backdropSharp(a, w, h);
-        Bitmap art = Bitmap.createBitmap(full, in, in, w - 2 * in, h - 2 * in);
+    /** Width the logo settles at when an app opens, as a share of the screen. */
+    static final float LAUNCH_W = 0.42f;
+    /** How far a launch logo may be enlarged past its own pixels before it looks soft. */
+    static final float MAX_ENLARGE = 1.5f;
+
+    /**
+     * The art for the launch zoom, drawn at the size it settles at (not the tile's small copy).
+     * Most apps ship only a 320x180 banner: those settle smaller, so they stay sharp. A hairline
+     * border is cut off so anti-aliased edges don't get extended.
+     */
+    Bitmap launchArt(AppEntry a) {
+        int w = Math.round(screenW * LAUNCH_W);
+        Drawable d = a.source != null ? a.source.get() : null;
+        if (d == null && a.source != null) d = a.banner;
+        Bitmap full;
+        if (d != null) {
+            if (d instanceof BitmapDrawable && ((BitmapDrawable) d).getBitmap() != null) {
+                // The bitmap's own pixels: the drawable's size is adjusted for density.
+                int own = Math.round(((BitmapDrawable) d).getBitmap().getWidth() * MAX_ENLARGE);
+                w = Math.min(w, Math.max(own, Math.round(tileW * FOCUS_SCALE)));
+            }
+            full = cropTo(d, w);
+            // See-through banners get a dark card behind them.
+            new Canvas(full).drawColor(0xFF1C1C1E, android.graphics.PorterDuff.Mode.DST_OVER);
+        } else {
+            full = tvosCard(a, w);
+        }
+        int in = Math.max(1, Math.round(w * 0.005f));
+        Bitmap art = Bitmap.createBitmap(full, in, in, full.getWidth() - 2 * in, full.getHeight() - 2 * in);
         if (art != full) full.recycle();
+        art.setHasMipMap(true);  // the zoom starts at the tile's size, well below the art's
         return art;
     }
 
@@ -1466,7 +1514,7 @@ public class MainActivity extends Activity {
      * The launch card, drawn in one pass so nothing distorts: a rounded rect that grows from the
      * card's on-screen rect to full screen while its corners flatten. Banner apps draw the banner
      * centre-cropped exactly like the card, with its edge pixels clamped outward, so the whole
-     * screen continues the card's own background; the logo settles at ~42% of the screen.
+     * screen continues the card's own background; the logo settles at the art's own size (launchArt).
      */
     static class LaunchCard extends Drawable {
         final RectF card;
@@ -1508,8 +1556,8 @@ public class MainActivity extends Activity {
             o.set(lerp(card.left, 0, f), lerp(card.top, 0, f), lerp(card.right, W, f), lerp(card.bottom, H, f));
             float rad = r0 * (1f - f);
             if (art != null) {
-                // Banner rect: starts as the card itself, ends centred at 42% of the screen.
-                float bw = lerp(card.width(), W * 0.42f, f), bh = lerp(card.height(), H * 0.42f, f);
+                // Banner rect: starts as the card itself, ends centred with the art at 1:1.
+                float bw = lerp(card.width(), art.getWidth(), f), bh = lerp(card.height(), art.getHeight(), f);
                 br.set(o.centerX() - bw / 2, o.centerY() - bh / 2, o.centerX() + bw / 2, o.centerY() + bh / 2);
                 float scale = Math.max(br.width() / art.getWidth(), br.height() / art.getHeight());
                 m.setScale(scale, scale);
@@ -1841,7 +1889,8 @@ public class MainActivity extends Activity {
         if (Inputs.showCard(this) && !l.inputs.isEmpty()) addInputsEntry(all);
         for (AppEntry e : all.values()) {
             if (e.banner == null || TVOS_CARD_PKGS.contains(e.pkg)) {
-                e.banner = new BitmapDrawable(getResources(), tvosCard(e));
+                e.source = null;
+                e.banner = new BitmapDrawable(getResources(), tvosCard(e, Math.round(tileW * FOCUS_SCALE)));
             }
             e.banner = fitBanner(e.banner);
         }
@@ -1954,8 +2003,14 @@ public class MainActivity extends Activity {
             e.pkg = ai.packageName;
             e.key = cn.flattenToShortString();
             e.label = ri.loadLabel(pm).toString();
-            e.banner = leanback ? ai.loadBanner(pm) : null;
-            e.icon = ri.loadIcon(pm);
+            if (leanback) {
+                int res = ai.getBannerResource();
+                e.source = () -> largest(pm, ai, res);
+                e.banner = e.source.get();
+                if (e.banner == null) e.banner = ai.loadBanner(pm);
+            }
+            e.icon = largest(pm, ai, ri.getIconResource());
+            if (e.icon == null) e.icon = ri.loadIcon(pm);
             e.color = tintFrom(e.icon);
             e.system = (ai.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
             e.launch = new Intent(Intent.ACTION_MAIN).addCategory(category).setComponent(cn)
